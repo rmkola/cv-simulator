@@ -6,6 +6,7 @@ using System.Text.Json.Nodes;
 using Ocpp.Core.Domain;
 using Ocpp.Core.Messages;
 using Ocpp.Core.Protocol;
+using Ocpp.Core.Simulation;
 using Ocpp.Core.Types;
 using Xunit;
 
@@ -174,6 +175,136 @@ public sealed class IntegrationTests : IAsyncLifetime
 
         Assert.Equal(ResetStatus.Accepted, result.Status);
         Assert.True(await WaitFor(() => _csms.BootCount > bootCountBefore)); // rebooted -> new BootNotification
+    }
+
+    [Fact]
+    public async Task QuickCommand_StopTransaction_ForUnknownTransaction_GoesOnTheWire()
+    {
+        await using var cp = NewChargePoint();
+
+        string? raw = null;
+        cp.Log += e =>
+        {
+            if (e is { Direction: LogDirection.Outgoing, Action: OcppAction.StopTransaction }) raw = e.Raw;
+        };
+
+        await cp.ConnectAsync();
+        Assert.True(await WaitFor(() => cp.LastBootStatus == RegistrationStatus.Accepted));
+
+        // No transaction was ever started: the quick command must still send it (no state machine).
+        var lines = new List<string>();
+        await QuickCommandRunner.RunAsync(
+            cp,
+            QuickCommandCatalog.ByAction(OcppAction.StopTransaction),
+            new QuickCommandParameters { TransactionId = 999, MeterWh = 1234 },
+            lines.Add);
+
+        Assert.NotNull(raw);
+        var payload = OcppJson.ParseFrame(raw!).Payload!;
+        Assert.Equal(999, payload["transactionId"]!.GetValue<int>());
+        Assert.Equal(1234, payload["meterStop"]!.GetValue<int>());
+        Assert.Contains(lines, l => l.StartsWith("←")); // the CSMS answered
+        Assert.Null(cp.GetConnector(1)!.ActiveTransaction); // local state untouched
+    }
+
+    [Fact]
+    public async Task QuickCommand_Repeat_SendsTheMessageSeveralTimes_AndDistortsIt()
+    {
+        await using var cp = NewChargePoint();
+
+        var sent = new List<string>();
+        cp.Log += e =>
+        {
+            if (e is { Direction: LogDirection.Outgoing, Action: OcppAction.StatusNotification } && e.Raw is { } r)
+                lock (sent) sent.Add(r);
+        };
+
+        await cp.ConnectAsync();
+        Assert.True(await WaitFor(() => cp.LastBootStatus == RegistrationStatus.Accepted));
+        lock (sent) sent.Clear(); // drop the boot-time status notifications
+
+        await QuickCommandRunner.RunAsync(
+            cp,
+            QuickCommandCatalog.ByAction(OcppAction.StatusNotification),
+            new QuickCommandParameters
+            {
+                ConnectorId = 1, RepeatCount = 3, RepeatIntervalMs = 0,
+                Distortion = Distortion.DropField, DistortionField = "status",
+            },
+            _ => { });
+
+        List<string> frames;
+        lock (sent) frames = sent.ToList();
+
+        Assert.Equal(3, frames.Count);
+        foreach (var frame in frames)
+        {
+            var payload = OcppJson.ParseFrame(frame).Payload!;
+            Assert.Null(payload["status"]);          // deliberately missing
+            Assert.NotNull(payload["connectorId"]);  // the rest is intact
+        }
+    }
+
+    [Fact]
+    public async Task QuickCommand_Session_TracksTransactionIdAndMeter()
+    {
+        await using var cp = NewChargePoint();
+        await cp.ConnectAsync();
+        Assert.True(await WaitFor(() => cp.LastBootStatus == RegistrationStatus.Accepted));
+
+        var session = new QuickCommandParameters
+        {
+            ConnectorId = 1, IdTag = "SESSION-TAG", TransactionId = 0, MeterWh = 0,
+            MeterIncrementWh = 1000, AdvanceMeterOnMeterValues = true,
+        };
+        var updates = 0;
+
+        // StartTransaction adopts the transaction id the Central System hands out.
+        await QuickCommandRunner.RunAsync(cp, QuickCommandCatalog.ByAction(OcppAction.StartTransaction),
+            session, _ => { }, _ => updates++);
+        Assert.True(session.TransactionId > 0);
+        Assert.Equal(1, updates);
+
+        // Each MeterValues advances the register and reports it under the live transaction.
+        string? lastMeterValues = null;
+        cp.Log += e => { if (e is { Direction: LogDirection.Outgoing, Action: OcppAction.MeterValues }) lastMeterValues = e.Raw; };
+
+        session.RepeatCount = 3;
+        session.RepeatIntervalMs = 0;
+        await QuickCommandRunner.RunAsync(cp, QuickCommandCatalog.ByAction(OcppAction.MeterValues),
+            session, _ => { }, _ => updates++);
+
+        Assert.Equal(3000, session.MeterWh);
+        Assert.Equal(4, updates);
+
+        var payload = OcppJson.ParseFrame(lastMeterValues!).Payload!;
+        Assert.Equal(session.TransactionId, payload["transactionId"]!.GetValue<int>());
+        var energy = payload["meterValue"]![0]!["sampledValue"]!.AsArray()
+            .Where(s => s!["measurand"]!.GetValue<string>() == "Energy.Active.Import.Register")
+            .Sum(s => int.Parse(s!["value"]!.GetValue<string>()));
+        Assert.Equal(3000, energy);
+    }
+
+    [Fact]
+    public async Task QuickCommand_StatusNotification_UpdatesTheConnector()
+    {
+        await using var cp = NewChargePoint();
+        await cp.ConnectAsync();
+        Assert.True(await WaitFor(() => cp.LastBootStatus == RegistrationStatus.Accepted));
+        Assert.Equal(ChargePointStatus.Available, cp.GetConnector(2)!.Status);
+
+        await QuickCommandRunner.RunAsync(cp, QuickCommandCatalog.ByAction(OcppAction.StatusNotification),
+            new QuickCommandParameters
+            {
+                ConnectorId = 2,
+                Status = ChargePointStatus.SuspendedEV,
+                ErrorCode = ChargePointErrorCode.HighTemperature,
+            },
+            _ => { });
+
+        Assert.Equal(ChargePointStatus.SuspendedEV, cp.GetConnector(2)!.Status);
+        Assert.Equal(ChargePointErrorCode.HighTemperature, cp.GetConnector(2)!.ErrorCode);
+        Assert.Equal(ChargePointStatus.Available, cp.GetConnector(1)!.Status); // other connectors untouched
     }
 
     // ---- In-process CSMS ----

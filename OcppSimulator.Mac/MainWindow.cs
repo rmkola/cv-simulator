@@ -60,6 +60,7 @@ public sealed class MainWindow : Window
         AddTab(tabControl, "Bağlantı", new ConnectionTab());
         AddTab(tabControl, "Konnektörler", new ConnectorsTab());
         AddTab(tabControl, "Mesajlar", new MessagesTab());
+        AddTab(tabControl, "Hızlı Komutlar", new QuickCommandsTab());
         AddTab(tabControl, "Konfigürasyon", new ConfigurationTab());
         AddTab(tabControl, "Local Auth List", new LocalAuthListTab());
         AddTab(tabControl, "Rezervasyonlar", new ReservationsTab());

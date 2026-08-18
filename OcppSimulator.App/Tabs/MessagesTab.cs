@@ -65,7 +65,43 @@ public sealed class MessagesTab : ChargePointTab
         {
             var resp = await Cp.SendRawAsync(action, _payload.Text);
             _response.Text = string.IsNullOrEmpty(resp) ? "(boş yanıt)" : resp;
+
+            // StatusNotification gönderildiyse local connector durumunu güncelle
+            if (action == OcppAction.StatusNotification)
+                ReflectStatusOnConnector(_payload.Text);
         });
+    }
+
+    /// <summary>StatusNotification payload'ını parse edip local connector durumunu günceller.</summary>
+    private void ReflectStatusOnConnector(string payload)
+    {
+        try
+        {
+            var node = System.Text.Json.Nodes.JsonNode.Parse(payload);
+            if (node is null) return;
+
+            // connector_id / connectorId
+            var connectorId = node["connector_id"]?.GetValue<int>()
+                              ?? node["connectorId"]?.GetValue<int>()
+                              ?? 1;
+
+            var c = Cp.GetConnector(connectorId);
+            if (c is null || c.Id == 0) return;
+
+            // status / Status
+            var statusStr = node["status"]?.GetValue<string>() ?? node["Status"]?.GetValue<string>();
+            if (Enum.TryParse<Ocpp.Core.Types.ChargePointStatus>(statusStr, true, out var status))
+                c.Status = status;
+
+            // errorCode / ErrorCode
+            var errorStr = node["error_code"]?.GetValue<string>() ?? node["errorCode"]?.GetValue<string>()
+                           ?? node["ErrorCode"]?.GetValue<string>() ?? "NoError";
+            if (Enum.TryParse<Ocpp.Core.Types.ChargePointErrorCode>(errorStr, true, out var errorCode))
+                c.ErrorCode = errorCode;
+
+            Cp.RaiseStateChanged();
+        }
+        catch { /* parse edilemediyse sessizce atla */ }
     }
 
     public override void RefreshUi() => _send.Enabled = Cp.IsConnected;

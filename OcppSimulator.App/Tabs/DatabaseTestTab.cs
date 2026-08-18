@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json.Nodes;
 using Ocpp.Core.Messages;
 using OcppSimulator.App;
 
@@ -26,6 +27,7 @@ public sealed class DatabaseTestTab : ChargePointTab
     private readonly ComboBox _direction = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230 };
     private readonly NumericUpDown _timeoutSeconds = new() { Minimum = 0, Maximum = 86_400, Value = 0, Width = 75 };
     private readonly CheckBox _waitTiming = new() { Text = "Süreleri bekle", AutoSize = true, Checked = true };
+    private readonly TextBox _idTagOverride = new() { Width = 130 };
     private readonly Label _infoLabel = new() { AutoSize = true, ForeColor = Color.DimGray, Margin = new Padding(3, 6, 3, 3) };
 
     private readonly DataGridView _grid = new();
@@ -39,9 +41,10 @@ public sealed class DatabaseTestTab : ChargePointTab
 
     private List<WebsocketLogRow> _rows = new();
     private CancellationTokenSource? _cts;
+    private int? _newTransactionId;
 
     private const int ColId = 0, ColTime = 1, ColType = 2, ColDir = 3,
-                        ColMessage = 4, ColStored = 5, ColReceived = 6, ColResult = 7;
+                        ColMessage = 4, ColStored = 5, ColReceived = 6, ColSend = 7;
 
     public DatabaseTestTab()
     {
@@ -77,6 +80,7 @@ public sealed class DatabaseTestTab : ChargePointTab
         _transactionId.Text = d.TransactionId;
         _timeoutSeconds.Value = Math.Clamp(d.TimeoutSeconds, 0, 86_400);
         _waitTiming.Checked = d.WaitTiming;
+        _idTagOverride.Text = d.IdTag;
     }
 
     // ---------------------------------------------------------------- layout
@@ -104,6 +108,7 @@ public sealed class DatabaseTestTab : ChargePointTab
 
         AddRow(table, Row(
             UiHelpers.MakeLabel("Yön"), _direction,
+            UiHelpers.MakeLabel("IdTag (boş=orijinal)"), _idTagOverride,
             UiHelpers.MakeLabel("Zaman Aşımı (sn, 0=sonsuz)"), _timeoutSeconds,
             _waitTiming, _replayButton, _stopButton, clearButton));
         AddRow(table, Row(_infoLabel));
@@ -133,7 +138,9 @@ public sealed class DatabaseTestTab : ChargePointTab
         _grid.Columns.Add(TextColumn("Message", 320, fill: true));
         _grid.Columns.Add(TextColumn("Kayıtlı Cevap", 260, fill: true));
         _grid.Columns.Add(TextColumn("Alınan Cevap", 260, fill: true));
-        _grid.Columns.Add(TextColumn("Sonuç", 140));
+        _grid.Columns.Add(ButtonColumn("Gönder", 80));
+
+        _grid.CellClick += Grid_CellClick;
         return box;
     }
 
@@ -153,6 +160,25 @@ public sealed class DatabaseTestTab : ChargePointTab
         SortMode = DataGridViewColumnSortMode.NotSortable,
         ReadOnly = true,
     };
+
+    private static DataGridViewButtonColumn ButtonColumn(string header, int width) => new()
+    {
+        HeaderText = header,
+        Width = width,
+        MinimumWidth = 60,
+        Text = "Gönder",
+        UseColumnTextForButtonValue = true,
+        SortMode = DataGridViewColumnSortMode.NotSortable,
+    };
+
+    private async void Grid_CellClick(object? sender, DataGridViewCellEventArgs e)
+    {
+        if (e.RowIndex < 0 || e.ColumnIndex != ColSend || _cts is not null) return;
+        var row = _grid.Rows[e.RowIndex];
+        row.Cells[ColSend].Value = "…";
+        await SendSingleRowAsync(e.RowIndex);
+        row.Cells[ColSend].Value = "Gönder";
+    }
 
     private static TableLayoutPanel Stack() => new()
     {
@@ -189,6 +215,7 @@ public sealed class DatabaseTestTab : ChargePointTab
         d.TransactionId = _transactionId.Text.Trim();
         d.TimeoutSeconds = (int)_timeoutSeconds.Value;
         d.WaitTiming = _waitTiming.Checked;
+        d.IdTag = _idTagOverride.Text.Trim();
         SettingsStore.Save(Cp.Settings);
         Report("■ Ayarlar kaydedildi (settings.json).");
     }
@@ -240,15 +267,15 @@ public sealed class DatabaseTestTab : ChargePointTab
         _grid.Rows.Clear();
         foreach (var r in _rows)
         {
-            _grid.Rows.Add(
+            var idx = _grid.Rows.Add(
                 r.Id,
                 r.CreatedTime?.ToString("yyyy-MM-dd HH:mm:ss") ?? "",
                 r.MessageType ?? "",
                 DirectionLabel(DatabaseReplayHelpers.ResolveDirection(r, DatabaseReplayHelpers.Direction.Auto)),
                 DatabaseReplayHelpers.Compact(r.Message),
                 DatabaseReplayHelpers.Compact(r.Response),
-                "",
                 "");
+            _grid.Rows[idx].Cells[ColSend].Value = "Gönder";
         }
     }
 
@@ -263,6 +290,7 @@ public sealed class DatabaseTestTab : ChargePointTab
 
         _cts = new CancellationTokenSource();
         SetBusy(true);
+        _newTransactionId = null;
         Report("▶ Oynatma başladı. Cevap beklerken 'Durdur' ile iptal edebilirsiniz.");
         Run(async () => await RunReplayAsync(_cts.Token));
     }
@@ -307,6 +335,26 @@ public sealed class DatabaseTestTab : ChargePointTab
         }
     }
 
+    /// <summary>Sends a single row on demand (Gönder button click).</summary>
+    private async Task SendSingleRowAsync(int index)
+    {
+        if (index < 0 || index >= _rows.Count) return;
+        var row = _rows[index];
+        var overrideDir = (DatabaseReplayHelpers.Direction)_direction.SelectedIndex;
+        var timeout = _timeoutSeconds.Value == 0
+            ? Timeout.InfiniteTimeSpan
+            : TimeSpan.FromSeconds((double)_timeoutSeconds.Value);
+
+        try
+        {
+            await ReplayRowAsync(index, row, overrideDir, timeout, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            Report($"   #{row.Id} hata: {ex.Message}");
+        }
+    }
+
     private async Task ReplayRowAsync(int index, WebsocketLogRow row, DatabaseReplayHelpers.Direction overrideDir, TimeSpan timeout, CancellationToken ct)
     {
         var dir = DatabaseReplayHelpers.ResolveDirection(row, overrideDir);
@@ -314,10 +362,12 @@ public sealed class DatabaseTestTab : ChargePointTab
 
         if (!DatabaseReplayHelpers.TryParseCall(row.Message, row.MessageType, out var action, out var payload))
         {
-            MarkResult(index, "mesaj yok / çözümlenemedi", Color.Gray);
             Report($"   #{row.Id} [{row.MessageType}] mesaj çözümlenemedi — atlandı.");
             return;
         }
+
+        // --- payload manipülasyonları ---
+        payload = ManipulatePayload(action, payload);
 
         ScrollTo(index);
         Report($"   #{row.Id} [{action}] gönderiliyor ({DirectionLabel(dir)})…");
@@ -335,7 +385,6 @@ public sealed class DatabaseTestTab : ChargePointTab
                 // Cihaz → sunucu: gerçek WebSocket üzerinden bağlı CSMS'e gönder.
                 if (!Cp.IsConnected)
                 {
-                    MarkResult(index, "bağlantı yok (CP→CS)", Color.Gray);
                     Report($"   #{row.Id} [{action}] atlandı — WebSocket bağlantısı yok.");
                     return;
                 }
@@ -348,23 +397,158 @@ public sealed class DatabaseTestTab : ChargePointTab
         }
         catch (TimeoutException)
         {
-            MarkResult(index, "zaman aşımı", Color.Firebrick);
             Report($"   #{row.Id} [{action}] zaman aşımı: {timeout.TotalSeconds:0} sn içinde cevap gelmedi.");
             return;
         }
         catch (Exception ex)
         {
-            MarkResult(index, "hata: " + ex.Message, Color.Firebrick);
             Report($"   #{row.Id} [{action}] hata: {ex.Message}");
             return;
         }
 
+        // --- Her CP→CS cevabından transactionId yakala (yanıt StartTransaction response olabilir) ---
+        if (dir == DatabaseReplayHelpers.Direction.ChargePointToServer && received is not null)
+            CaptureTransactionId(received);
+
         SetCell(index, ColReceived, DatabaseReplayHelpers.Compact(received));
         var (match, note) = DatabaseReplayHelpers.CompareResponses(row.Response, received);
-        MarkResult(index, match ? "Eşleşti" : note == "kayıtlı cevap yok" ? "kayıtlı cevap yok" : "Farklı",
-            match ? Color.SeaGreen : Color.Firebrick);
         Report($"   #{row.Id} [{action}] → {(match ? "EŞLEŞTİ" : "FARKLI")} ({note})" +
                (string.IsNullOrWhiteSpace(received) ? "" : $" — {DatabaseReplayHelpers.Compact(received, 300)}"));
+    }
+
+    // ---------------------------------------------------------------- payload manipulation
+
+    /// <summary>
+    /// Replaces IdTag in StartTransaction and transactionId in subsequent messages.
+    /// </summary>
+    private string ManipulatePayload(string action, string payload)
+    {
+        try
+        {
+            var node = JsonNode.Parse(payload);
+            if (node is null) return payload;
+            bool changed = false;
+
+            // StartTransaction: replace idTag (id_tag veya idTag)
+            if (action.Equals(OcppAction.StartTransaction, StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(_idTagOverride.Text))
+            {
+                var idTag = _idTagOverride.Text.Trim();
+                if (node["id_tag"] is not null) { node["id_tag"] = idTag; changed = true; }
+                else if (node["idTag"] is not null) { node["idTag"] = idTag; changed = true; }
+                if (changed) Report($"   → idTag '{idTag}' olarak değiştirildi.");
+            }
+
+            // StopTransaction / MeterValues: replace transactionId
+            if (_newTransactionId.HasValue &&
+                (action.Equals(OcppAction.StopTransaction, StringComparison.OrdinalIgnoreCase) ||
+                 action.Equals(OcppAction.MeterValues, StringComparison.OrdinalIgnoreCase)))
+            {
+                string[] keys = ["transaction_id", "transactionId", "TransactionId"];
+                foreach (var key in keys)
+                {
+                    if (node[key] is not null)
+                    {
+                        var txnId = node[key]!.GetValue<int>();
+                        node[key] = _newTransactionId.Value;
+                        Report($"   → {key}: {txnId} → {_newTransactionId.Value} olarak değiştirildi.");
+                        changed = true;
+                        break;
+                    }
+                }
+                if (!changed)
+                    Report($"   ⚠ ManipulatePayload: '{action}' mesajında transactionId alanı bulunamadı");
+            }
+
+            return changed ? node.ToJsonString() : payload;
+        }
+        catch (Exception ex)
+        {
+            Report($"   ⚠ ManipulatePayload hata: {ex.Message}");
+            return payload;
+        }
+    }
+
+    /// <summary>Extracts transactionId from a StartTransaction response.
+    /// Handles bare JSON, CALLRESULT [3, id, payload], and CALL [2, id, action, payload] frames.</summary>
+    /// <summary>Extracts connector_id from the StartTransaction row in _rows.</summary>
+    private int? ExtractConnectorIdFromRows()
+    {
+        var startRow = _rows.FirstOrDefault(r =>
+            r.MessageType?.Contains("StartTransaction", StringComparison.OrdinalIgnoreCase) == true);
+        if (startRow?.Message is null) return null;
+        try
+        {
+            var node = JsonNode.Parse(startRow.Message);
+            if (node is null) return null;
+            return node["connector_id"]?.GetValue<int>() ?? node["connectorId"]?.GetValue<int>();
+        }
+        catch { return null; }
+    }
+
+    private void CaptureTransactionId(string? response)
+    {
+        if (string.IsNullOrWhiteSpace(response))
+        {
+            Report("   ⚠ CaptureTransactionId: boş cevap");
+            return;
+        }
+        try
+        {
+            JsonNode? payload = null;
+            var root = JsonNode.Parse(response);
+            if (root is JsonArray arr && arr.Count >= 3)
+            {
+                if (arr[0] is JsonValue v0 && v0.TryGetValue<int>(out var t0) && t0 == 3)
+                    payload = arr[2];
+                else if (arr[0] is JsonValue v1 && v1.TryGetValue<int>(out var t1) && t1 == 2)
+                    payload = arr[3];
+            }
+            else
+                payload = root;
+
+            if (payload is null)
+            {
+                Report($"   ⚠ CaptureTransactionId: payload null (tip: {root?.GetType().Name})");
+                return;
+            }
+
+            // transactionId'yi birden fazla yoldan ara (snake_case + camelCase)
+            int? txnId = null;
+            if (payload is JsonObject obj)
+            {
+                string[] keys = ["transaction_id", "transactionId", "TransactionId"];
+                foreach (var key in keys)
+                {
+                    if (obj.TryGetPropertyValue(key, out var val) && val != null)
+                    {
+                        txnId = val.GetValue<int>();
+                        break;
+                    }
+                }
+            }
+
+            if (txnId is not null)
+            {
+                _newTransactionId = txnId;
+                Report($"   ★ Yeni transactionId alındı: {txnId}");
+                // Connector'ı da güncelle (Konnektörler tabındaki durumu değişsin)
+                var connId = ExtractConnectorIdFromRows();
+                if (connId is not null)
+                {
+                    Cp.UpdateConnectorTransaction(connId.Value, txnId.Value);
+                    Report($"   ★ Connector {connId} transactionId güncellendi: {txnId}");
+                }
+            }
+            else
+            {
+                Report($"   ⚠ CaptureTransactionId: transactionId bulunamadı — cevap: {response[..Math.Min(200, response.Length)]}");
+            }
+        }
+        catch (Exception ex)
+        {
+            Report($"   ⚠ CaptureTransactionId hata: {ex.Message}");
+        }
     }
 
     // ---------------------------------------------------------------- grid / transcript helpers
@@ -381,16 +565,7 @@ public sealed class DatabaseTestTab : ChargePointTab
         if (row < _grid.Rows.Count) _grid.Rows[row].Cells[col].Value = text;
     });
 
-    private void MarkResult(int row, string text, Color color) => this.RunOnUi(() =>
-    {
-        if (row >= _grid.Rows.Count) return;
-        var cell = _grid.Rows[row].Cells[ColResult];
-        cell.Value = text;
-        cell.Style.BackColor = color;
-        cell.Style.ForeColor = color == Color.SeaGreen || color == Color.Firebrick ? Color.White : Color.Black;
-        cell.Style.SelectionBackColor = color;
-        cell.Style.SelectionForeColor = Color.White;
-    });
+
 
     private void ScrollTo(int row) => this.RunOnUi(() =>
     {

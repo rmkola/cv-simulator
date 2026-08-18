@@ -69,4 +69,7 @@ public sealed class DatabaseTestSettings
 
     /// <summary>Wait for the CreatedTime gaps between rows during replay.</summary>
     public bool WaitTiming { get; set; } = true;
+
+    /// <summary>Custom IdTag to replace in StartTransaction messages during replay.</summary>
+    public string IdTag { get; set; } = "";
 }

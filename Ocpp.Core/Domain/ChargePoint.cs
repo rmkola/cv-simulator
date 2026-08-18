@@ -72,6 +72,33 @@ public sealed partial class ChargePoint : IAsyncDisposable
 
     public Connector? GetConnector(int id) => Connectors.FirstOrDefault(c => c.Id == id);
 
+    /// <summary>
+    /// Updates the active transaction on a connector with the given transactionId.
+    /// Used by the database replay test to associate the CSMS-assigned transactionId
+    /// with the local connector state.
+    /// </summary>
+    public void UpdateConnectorTransaction(int connectorId, int transactionId, string? idTag = null)
+    {
+        var c = GetConnector(connectorId);
+        if (c is null || c.Id == 0) return;
+
+        lock (_sync)
+        {
+            if (c.ActiveTransaction is { IsActive: true } tx)
+            {
+                tx.TransactionId = transactionId;
+            }
+            else
+            {
+                c.ActiveTransaction = new Transaction(connectorId, idTag ?? "", (int)Math.Round(c.MeterWh), DateTimeOffset.UtcNow)
+                {
+                    TransactionId = transactionId,
+                };
+            }
+        }
+        RaiseStateChanged();
+    }
+
     // ---------------------------------------------------------------- connection lifecycle
 
     public async Task ConnectAsync(CancellationToken ct = default)

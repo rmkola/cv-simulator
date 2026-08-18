@@ -92,10 +92,29 @@ public sealed class DatabaseTestService
         if (string.IsNullOrWhiteSpace(stationCode))
             throw new InvalidOperationException("StationCode bulunamadı (kayıtlarda boş).");
 
+        // StartTransaction mesajından connector_id ve id_tag'yi çıkar
+        var connectorId = ExtractConnectorId(txRows);
+        var startIdTag = ExtractIdTag(txRows);
+
         // 2) Every row of that station inside the range, ordered by Id.
         var rangeRows = await QueryRowsAsync(conn, tableName, col,
             $"{Q(col["Id"])} BETWEEN @min AND @max AND {Q(col["StationCode"])} = @station",
             new[] { ("@min", (object)startId), ("@max", (object)endId), ("@station", (object)stationCode) }, ct);
+
+        // Filtreleme: connector_id varsa ona göre, yoksa id_tag'e göre
+        // StatusNotification her zaman dahil edilir
+        rangeRows = FilterRows(rangeRows, connectorId, startIdTag);
+
+        // 3) Expand the range to include the Available StatusNotification after StopTransaction.
+        var expandedEndId = await ExpandToAvailableStatusAsync(conn, tableName, col, stationCode, endId, connectorId, txRows, ct);
+        if (expandedEndId > endId)
+        {
+            endId = expandedEndId;
+            rangeRows = await QueryRowsAsync(conn, tableName, col,
+                $"{Q(col["Id"])} BETWEEN @min AND @max AND {Q(col["StationCode"])} = @station",
+                new[] { ("@min", (object)startId), ("@max", (object)endId), ("@station", (object)stationCode) }, ct);
+            rangeRows = FilterRows(rangeRows, connectorId, startIdTag);
+        }
 
         var lookup = new TransactionLookup(startId, endId, stationCode, txRows.Count, rangeRows.Count);
         return (lookup, rangeRows);
@@ -113,7 +132,8 @@ public sealed class DatabaseTestService
         return names;
     }
 
-    /// <summary>Maps logical names to the actual column names found in the table (case-insensitive).</summary>
+    /// <summary>Maps logical names to the actual column names found in the table (case-insensitive).
+    /// Direction is optional: if the table has no direction-ish column the entry is simply omitted.</summary>
     private static Dictionary<string, string> ResolveColumns(IReadOnlyList<string> actual)
     {
         var resolved = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -122,8 +142,12 @@ public sealed class DatabaseTestService
             var match = aliases.FirstOrDefault(a =>
                 actual.Any(c => string.Equals(c, a, StringComparison.OrdinalIgnoreCase)));
             if (match is null)
+            {
+                if (logical == "Direction")
+                    continue; // Direction kolonu opsiyoneldir
                 throw new InvalidOperationException(
                     $"'{logical}' sütunu tabloda bulunamadı. Bulunan sütunlar: {string.Join(", ", actual)}");
+            }
             resolved[logical] = actual.First(c => string.Equals(c, match, StringComparison.OrdinalIgnoreCase));
         }
         return resolved;
@@ -155,7 +179,8 @@ public sealed class DatabaseTestService
         IDataRecord reader, IReadOnlyDictionary<string, int> ord, IReadOnlyDictionary<string, string> col)
     {
         string? Str(string logical) =>
-            ord.TryGetValue(col[logical], out var i) && !reader.IsDBNull(i)
+            col.TryGetValue(logical, out var colName) &&
+            ord.TryGetValue(colName, out var i) && !reader.IsDBNull(i)
                 ? Convert.ToString(reader.GetValue(i), CultureInfo.InvariantCulture)
                 : null;
 
@@ -183,6 +208,142 @@ public sealed class DatabaseTestService
             Response = Str("Response"),
             Direction = Str("Direction"),
         };
+    }
+
+    /// <summary>
+    /// After StopTransaction, searches for the next StatusNotification with "Available" status
+    /// for the same station and expands endId to include it (and all rows in between).
+    /// </summary>
+    private static async Task<long> ExpandToAvailableStatusAsync(
+        MySqlConnection conn, string table, IReadOnlyDictionary<string, string> col,
+        string stationCode, long currentEndId, int? connectorId,
+        IReadOnlyList<WebsocketLogRow> txRows, CancellationToken ct)
+    {
+        var stopRow = txRows.LastOrDefault(r =>
+            r.MessageType?.Contains("StopTransaction", StringComparison.OrdinalIgnoreCase) == true);
+        if (stopRow is null)
+            return currentEndId;
+
+        // MessageType = 'StatusNotification' AND Message LIKE '%Available%'
+        var availRow = (await QueryRowsAsync(conn, table, col,
+            $"{Q(col["Id"])} > @after AND {Q(col["StationCode"])} = @station AND " +
+            $"{Q(col["MessageType"])} = @sn AND {Q(col["Message"])} LIKE @avail",
+            new[] {
+                ("@after", (object)currentEndId),
+                ("@station", (object)stationCode),
+                ("@sn", (object)("StatusNotification")),
+                ("@avail", (object)("%Available%")),
+            }, ct)).FirstOrDefault();
+
+        if (availRow is not null &&
+            (connectorId is null || MessageHasConnectorId(availRow.Message ?? "", connectorId.Value)))
+            return availRow.Id;
+
+        return currentEndId;
+    }
+
+    /// <summary>Extracts connector_id from the StartTransaction message in txRows.</summary>
+    private static int? ExtractConnectorId(IReadOnlyList<WebsocketLogRow> txRows)
+    {
+        var startRow = txRows.FirstOrDefault(r =>
+            r.MessageType?.Contains("StartTransaction", StringComparison.OrdinalIgnoreCase) == true);
+        if (startRow?.Message is null) return null;
+        try
+        {
+            var node = JsonNode.Parse(startRow.Message);
+            if (node is null) return null;
+            return node["connector_id"]?.GetValue<int>() ?? node["connectorId"]?.GetValue<int>();
+        }
+        catch { return null; }
+    }
+
+    /// <summary>Extracts id_tag from the StartTransaction message in txRows.</summary>
+    private static string? ExtractIdTag(IReadOnlyList<WebsocketLogRow> txRows)
+    {
+        var startRow = txRows.FirstOrDefault(r =>
+            r.MessageType?.Contains("StartTransaction", StringComparison.OrdinalIgnoreCase) == true);
+        if (startRow?.Message is null) return null;
+        try
+        {
+            var node = JsonNode.Parse(startRow.Message);
+            if (node is null) return null;
+            return node["id_tag"]?.GetValue<string>() ?? node["idTag"]?.GetValue<string>();
+        }
+        catch { return null; }
+    }
+
+    /// <summary>Filters rows: connector_id varsa ona göre, yoksa id_tag'e göre.
+    /// StatusNotification her zaman dahil edilir.</summary>
+    private static List<WebsocketLogRow> FilterRows(
+        List<WebsocketLogRow> rows, int? connectorId, string? idTag)
+    {
+        return rows.Where(r =>
+        {
+            // Message null veya boşsa dahil et
+            if (string.IsNullOrWhiteSpace(r.Message))
+                return true;
+            // connector_id varsa ona göre filtrele (StatusNotification dahil hepsi)
+            if (connectorId is not null)
+                return MessageHasConnectorId(r.Message, connectorId.Value);
+            // connector_id yoksa id_tag'e göre filtrele
+            if (!string.IsNullOrWhiteSpace(idTag))
+                return MessageHasIdTag(r.Message, idTag);
+            // Hiçbir filtre yoksa dahil et
+            return true;
+        }).ToList();
+    }
+
+    /// <summary>Checks if a message's JSON payload contains the given connector_id.
+    /// Also checks ConnectorOrder / connector_order (Authorize tipi mesajlarda kullanılır).</summary>
+    private static bool MessageHasConnectorId(string message, int connectorId)
+    {
+        try
+        {
+            var payload = ExtractPayload(message);
+            if (payload is null) return true;
+            // connector_id / connectorId kontrolü
+            var cid = payload["connector_id"]?.GetValue<int>()
+                      ?? payload["connectorId"]?.GetValue<int>();
+            if (cid is not null)
+                return cid == connectorId;
+            // ConnectorOrder / connector_order kontrolü (Authorize)
+            var co = payload["ConnectorOrder"]?.GetValue<int>()
+                     ?? payload["connector_order"]?.GetValue<int>();
+            if (co is not null)
+                return co == connectorId;
+            // Hiçbiri yoksa dahil et
+            return true;
+        }
+        catch { return true; }
+    }
+
+    /// <summary>Checks if a message's JSON payload contains the given id_tag.</summary>
+    private static bool MessageHasIdTag(string message, string idTag)
+    {
+        try
+        {
+            var payload = ExtractPayload(message);
+            if (payload is null) return true;
+            var tag = payload["id_tag"]?.GetValue<string>() ?? payload["idTag"]?.GetValue<string>();
+            return string.IsNullOrEmpty(tag) ||
+                   string.Equals(tag, idTag, StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return true; }
+    }
+
+    /// <summary>Extracts the payload from an OCPP-J frame, or args from wrapper, or root as-is.</summary>
+    private static JsonNode? ExtractPayload(string message)
+    {
+        var root = JsonNode.Parse(message);
+        if (root is null) return null;
+        // OCPP-J CALL frame: [2, id, action, payload]
+        if (root is JsonArray arr && arr.Count >= 4 &&
+            arr[0] is JsonValue v && v.TryGetValue<int>(out var t) && t == 2)
+            return arr[3];
+        // Wrapper format: {"method":..., "args":{...}}
+        if (root is JsonObject obj && obj.TryGetPropertyValue("args", out var args) && args is JsonObject)
+            return args;
+        return root;
     }
 
     private static string Q(string identifier) => $"`{identifier}`";

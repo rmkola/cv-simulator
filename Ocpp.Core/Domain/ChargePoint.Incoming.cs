@@ -32,6 +32,7 @@ public sealed partial class ChargePoint
             OcppAction.Reset                  => HandleReset(Req<ResetRequest>(payload)),
             OcppAction.SendLocalList          => HandleSendLocalList(Req<SendLocalListRequest>(payload)),
             OcppAction.SetChargingProfile     => HandleSetChargingProfile(Req<SetChargingProfileRequest>(payload)),
+            OcppAction.StatusNotification     => HandleStatusNotification(Req<StatusNotificationRequest>(payload)),
             OcppAction.TriggerMessage         => HandleTriggerMessage(Req<TriggerMessageRequest>(payload)),
             OcppAction.UnlockConnector        => HandleUnlockConnector(Req<UnlockConnectorRequest>(payload)),
             OcppAction.UpdateFirmware         => HandleUpdateFirmware(Req<UpdateFirmwareRequest>(payload)),
@@ -49,6 +50,49 @@ public sealed partial class ChargePoint
         => _ = Task.Run(async () => { await Task.Delay(delayMs).ConfigureAwait(false); await SafeSend(action).ConfigureAwait(false); });
 
     // ---- Core ----
+
+    /// <summary>
+    /// Handles an incoming StatusNotification (CS → CP). Updates the local connector's status
+    /// and error code so the ConnectorsTab reflects the change immediately.
+    /// If status is Charging and the connector has no active transaction, creates a placeholder.
+    /// </summary>
+    private StatusNotificationResponse HandleStatusNotification(StatusNotificationRequest r)
+    {
+        var c = GetConnector(r.ConnectorId);
+        if (c is not null && c.Id != 0)
+        {
+            lock (_sync)
+            {
+                c.ErrorCode = r.ErrorCode;
+                c.Status = r.Status;
+            }
+
+            // Charging durumunda transactionId güncelle
+            if (r.Status == ChargePointStatus.Charging && c.ActiveTransaction is null)
+            {
+                // Yeni bir transaction oluştur (transactionId CSMS tarafından atanacak)
+                var tx = new Transaction(r.ConnectorId, "", (int)Math.Round(c.MeterWh), DateTimeOffset.UtcNow);
+                c.ActiveTransaction = tx;
+            }
+            else if (r.Status is ChargePointStatus.Available or ChargePointStatus.Finishing or
+                     ChargePointStatus.Unavailable or ChargePointStatus.Faulted)
+            {
+                // Transaction bitirildi
+                if (c.ActiveTransaction is { IsActive: true } activeTx)
+                {
+                    activeTx.MeterStop = (int)Math.Round(c.MeterWh);
+                    activeTx.StopTime = DateTimeOffset.UtcNow;
+                    c.ActiveTransaction = null;
+                }
+            }
+
+            c.CablePluggedIn = r.Status is not (ChargePointStatus.Available or
+                ChargePointStatus.Unavailable or ChargePointStatus.Faulted);
+        }
+
+        RaiseStateChanged();
+        return new StatusNotificationResponse();
+    }
 
     private ChangeAvailabilityResponse HandleChangeAvailability(ChangeAvailabilityRequest r)
     {

@@ -44,4 +44,29 @@ public sealed class ChargePointSettings
         var baseUrl = CentralSystemUrl.TrimEnd('/');
         return new Uri($"{baseUrl}/{Uri.EscapeDataString(ChargePointId)}");
     }
+
+    /// <summary>Settings for the "Veritabanı Testi" tab (MySQL connection and replay defaults).</summary>
+    public DatabaseTestSettings DatabaseTest { get; set; } = new();
+}
+
+/// <summary>
+/// Connection details and replay defaults for the database replay test. Saved with the rest of the
+/// settings via <c>SettingsStore</c>, so the MySQL connection string survives restarts.
+/// </summary>
+public sealed class DatabaseTestSettings
+{
+    /// <summary>ADO.NET / MySqlConnector connection string (e.g. Server=...;Database=...;User Id=...;Password=...).</summary>
+    public string ConnectionString { get; set; } = "";
+
+    /// <summary>Name of the WebSocket log table.</summary>
+    public string TableName { get; set; } = "Websocket_log";
+
+    /// <summary>Last transaction id looked up, so it can be restored in the UI.</summary>
+    public string TransactionId { get; set; } = "";
+
+    /// <summary>Seconds to wait for a single response; 0 = wait forever (debugging).</summary>
+    public int TimeoutSeconds { get; set; }
+
+    /// <summary>Wait for the CreatedTime gaps between rows during replay.</summary>
+    public bool WaitTiming { get; set; } = true;
 }

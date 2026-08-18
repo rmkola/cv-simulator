@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Ocpp.Core.Messages;
 using Ocpp.Core.Protocol;
@@ -258,14 +259,38 @@ public sealed partial class ChargePoint : IAsyncDisposable
     /// Sends an arbitrary CP-initiated CALL with a hand-edited JSON payload and returns the raw
     /// response payload JSON. Powers the manual "Messages" tab.
     /// </summary>
-    public async Task<string> SendRawAsync(string action, string payloadJson, CancellationToken ct = default)
+    public Task<string> SendRawAsync(string action, string payloadJson, CancellationToken ct = default)
+        => SendRawAsync(action, payloadJson, timeout: null, ct);
+
+    /// <summary>
+    /// Same as <see cref="SendRawAsync(string,string,CancellationToken)"/> but with a response timeout.
+    /// Pass <see cref="Timeout.InfiniteTimeSpan"/> to wait indefinitely for the response (used by the
+    /// database replay test, where a debugged peer may answer very late or not at all).
+    /// </summary>
+    public async Task<string> SendRawAsync(string action, string payloadJson, TimeSpan? timeout, CancellationToken ct = default)
     {
         JsonNode node;
         try { node = JsonNode.Parse(string.IsNullOrWhiteSpace(payloadJson) ? "{}" : payloadJson) ?? new JsonObject(); }
         catch (Exception ex) { throw new InvalidOperationException($"Geçersiz JSON: {ex.Message}", ex); }
 
-        var frame = await _client.CallRawAsync(action, node, ct: ct).ConfigureAwait(false);
-        return frame.Payload?.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }) ?? "";
+        var frame = await _client.CallRawAsync(action, node, timeout, ct).ConfigureAwait(false);
+        return frame.Payload?.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) ?? "";
+    }
+
+    /// <summary>
+    /// Injects a Central System → Charge Point CALL directly into the local handler (bypassing the
+    /// WebSocket transport) and returns the CALLRESULT payload as compact JSON. This lets the simulator
+    /// answer recorded server requests offline — used by the database replay test to compare the
+    /// simulator's response with what the real device answered.
+    /// </summary>
+    public async Task<string> HandleIncomingRawAsync(string action, string payloadJson)
+    {
+        JsonNode node;
+        try { node = JsonNode.Parse(string.IsNullOrWhiteSpace(payloadJson) ? "{}" : payloadJson) ?? new JsonObject(); }
+        catch (Exception ex) { throw new InvalidOperationException($"Geçersiz JSON: {ex.Message}", ex); }
+
+        var response = await HandleIncomingAsync(action, node, CancellationToken.None).ConfigureAwait(false);
+        return JsonSerializer.Serialize(response, response.GetType(), OcppJson.Options);
     }
 
     public async Task<DataTransferResponse> SendDataTransferAsync(string vendorId, string? messageId, string? data, CancellationToken ct = default)

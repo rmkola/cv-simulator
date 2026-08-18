@@ -59,6 +59,7 @@ public sealed class MainForm : Form
         AddTab(tabControl, "Konnektörler", new ConnectorsTab());
         AddTab(tabControl, "Mesajlar", new MessagesTab());
         AddTab(tabControl, "Hızlı Komutlar", new QuickCommandsTab());
+        AddTab(tabControl, "Veritabanı Testi", new DatabaseTestTab());
         AddTab(tabControl, "Konfigürasyon", new ConfigurationTab());
         AddTab(tabControl, "Local Auth List", new LocalAuthListTab());
         AddTab(tabControl, "Rezervasyonlar", new ReservationsTab());

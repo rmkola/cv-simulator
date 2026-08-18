@@ -11,7 +11,7 @@ Smart Charging, Remote Trigger.
 | Proje | Açıklama |
 |-------|----------|
 | `Ocpp.Core` | Protokol, mesaj/tip modelleri, `ChargePoint` durum makinesi (platformdan bağımsız). |
-| `OcppSimulator.App` | WinForms arayüzü (9 sekme) — yalnızca Windows. |
+| `OcppSimulator.App` | WinForms arayüzü (10 sekme) — yalnızca Windows. |
 | `OcppSimulator.Mac` | Avalonia arayüzü (9 sekme) — macOS / Linux / Windows. |
 | `Ocpp.TestServer` | Geliştirme için minimal yerel CSMS (konsol). |
 | `Ocpp.Core.Tests` | xUnit birim + uçtan uca entegrasyon testleri (29 test). |
@@ -94,12 +94,34 @@ dotnet publish OcppSimulator.Mac -c Release -r osx-x64   --self-contained -o pub
 2. **Konnektörler** — canlı konnektör durumları; kablo tak/çıkar, RFID Authorize,
    transaction başlat/durdur, MeterValues, güç ve arıza simülasyonu.
 3. **Mesajlar** — her CP→CS mesajını düzenlenebilir JSON payload ile elle gönder.
-4. **Konfigürasyon** — 43 standart konfigürasyon anahtarı (düzenlenebilir).
-5. **Local Auth List** — SendLocalList ile gelen liste ve versiyon.
-6. **Rezervasyonlar** — ReserveNow/CancelReservation ile yönetilen rezervasyonlar.
-7. **Smart Charging** — SetChargingProfile ile kurulan charging profile'lar.
-8. **Firmware / Diagnostics** — firmware & diagnostics durumu; durum bildirimi gönderme.
-9. **Log** — ham OCPP-J trafiği (yön renkli, dışa aktarılabilir).
+4. **Hızlı Komutlar** — tek tıkla CP→CS komutları ve dengesiz cihaz senaryoları.
+5. **Veritabanı Testi** — MySQL `Websocket_log` tablosundaki gerçek kayıtlı trafiği simülatöre yeniden oynatır (aşağıya bakın).
+6. **Konfigürasyon** — 43 standart konfigürasyon anahtarı (düzenlenebilir).
+7. **Local Auth List** — SendLocalList ile gelen liste ve versiyon.
+8. **Rezervasyonlar** — ReserveNow/CancelReservation ile yönetilen rezervasyonlar.
+9. **Smart Charging** — SetChargingProfile ile kurulan charging profile'lar.
+10. **Firmware / Diagnostics** — firmware & diagnostics durumu; durum bildirimi gönderme.
+11. **Log** — ham OCPP-J trafiği (yön renkli, dışa aktarılabilir).
+
+## Veritabanı Testi Sekmesi
+
+CSMS'in MySQL `Websocket_log` tablosunda kayıtlı gerçek bir transaction'ın trafiğini simülatöre yeniden
+oynatır ve her canlı cevabı kayıtlı `Response` ile yan yana karşılaştırır:
+
+1. **Connection String** girin (ör. `Server=...;Database=...;User Id=...;Password=...`) — `settings.json`'a kaydedilir.
+2. `transactionId` yazıp **Getir**'e basın: tablo üzerinde transaction'ın **başlangıç/bitiş Id**'si bulunur,
+   **StationCode** (StartTransaction kaydından, yoksa ilk kayıttan) alınır ve Id aralığındaki o istasyona ait
+   tüm kayıtlar Id sırasıyla yüklenir.
+3. **Yeniden Oynat**: her kayıt, `CreatedTime` farkı kadar bekletilerek gönderilir.
+   - `MessageType` **CP→CS** (StartTransaction, MeterValues, ...) ise mesaj canlı WebSocket bağlantısından CSMS'e gönderilir.
+   - **CS→CP** (RemoteStartTransaction, ...) ise mesaj doğrudan simülatörün OCPP handler'ına enjekte edilir (bağlantı gerekmez).
+   - Yön, mesaj tipinden otomatik çıkarılır; **Yön** kutusuyla zorlanabilir.
+4. Gelen cevap, kayıtlı `Response` ile JSON derin karşılaştırması yapılır; **Eşleşti** / **Farklı** renkli gösterilir.
+
+Cevap beklerken varsayılan **zaman aşımı sonsuzdur** (0 = sonsuz) — hata ayıklama yapılan bir cihaz geç cevap
+verebilir; **Durdur** butonu oynatmayı iptal eder. `Message` ve `Response` sütunları hem ham OCPP-J çerçevesi
+(`[2,"id","Action",{...}]`) hem de yalın JSON payload olarak saklanmış kayıtlarla çalışır; sütun adları tablo
+şemasından büyük/küçük harf duyarsız çözülür (örn. `transaction_id`, `Station_Code` gibi varyantlar da tanınır).
 
 ## Test CSMS Komutları
 

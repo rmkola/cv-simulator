@@ -1,0 +1,23 @@
+# ===== Build outputs =====
+bin/
+obj/
+publish/
+
+# ===== Compiled binaries =====
+*.dll
+*.pdb
+*.exe
+
+# ===== Visual Studio / IDE =====
+.vs/
+*.user
+*.suo
+*.userprefs
+*.DotSettings.user
+.idea/
+*.sln.iml
+.vscode/
+
+# ===== OS =====
+.DS_Store
+Thumbs.db

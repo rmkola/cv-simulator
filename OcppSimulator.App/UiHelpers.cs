@@ -1,6 +1,36 @@
 using Ocpp.Core.Domain;
+using System.Windows.Forms;
 
 namespace OcppSimulator.App;
+
+/// <summary>Statik hata gösterim servisi. Hataları StatusStrip'de gösterir.</summary>
+public static class ErrorService
+{
+    private static ToolStripStatusLabel? _statusLabel;
+    private static System.Windows.Forms.Timer? _clearTimer;
+
+    /// <summary>StatusStrip label'ını kaydeder.</summary>
+    public static void Initialize(ToolStripStatusLabel statusLabel)
+    {
+        _statusLabel = statusLabel;
+        _clearTimer = new System.Windows.Forms.Timer { Interval = 5000 };
+        _clearTimer.Tick += (_, _) =>
+        {
+            _clearTimer.Stop();
+            if (_statusLabel != null) _statusLabel.Text = "";
+        };
+    }
+
+    /// <summary>Hata mesajını StatusStrip'de gösterir.</summary>
+    public static void ShowError(string message)
+    {
+        if (_statusLabel == null) return;
+        _statusLabel.Text = $"HATA: {message}";
+        _statusLabel.ForeColor = Color.Firebrick;
+        _clearTimer?.Stop();
+        _clearTimer?.Start();
+    }
+}
 
 /// <summary>Small helpers for building the Windows Forms UI in code.</summary>
 public static class UiHelpers
@@ -75,10 +105,10 @@ public abstract class ChargePointTab : UserControl
     /// <summary>Re-render from current ChargePoint state. Always invoked on the UI thread.</summary>
     public virtual void RefreshUi() { }
 
-    /// <summary>Fire-and-forget an async CP operation, surfacing errors as a message box.</summary>
+    /// <summary>Fire-and-forget an async CP operation, surfacing errors in the status bar.</summary>
     protected async void Run(Func<Task> action)
     {
         try { await action(); }
-        catch (Exception ex) { MessageBox.Show(ex.Message, "OCPP", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+        catch (Exception ex) { ErrorService.ShowError(ex.Message); }
     }
 }

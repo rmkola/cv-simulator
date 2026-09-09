@@ -92,6 +92,7 @@ public sealed class MainForm : Form
         _statusStrip.Items.Add(new ToolStripStatusLabel("|"));
         _statusStrip.Items.Add(_notifyLabel);
         Controls.Add(_statusStrip);
+        ErrorService.Initialize(_notifyLabel);
     }
 
     private void WireEvents()

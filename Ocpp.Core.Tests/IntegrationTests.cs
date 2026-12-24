@@ -286,6 +286,31 @@ public sealed class IntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Scenario_CiftStartTransaction_AyniBaslangicla_beklemeden_gonderir_ve_sonucu_raporlar()
+    {
+        await using var cp = NewChargePoint();
+        await cp.ConnectAsync();
+        Assert.True(await WaitFor(() => cp.LastBootStatus == RegistrationStatus.Accepted));
+
+        var starts = new ConcurrentQueue<string>();
+        cp.Log += e => { if (e is { Direction: LogDirection.Outgoing, Action: OcppAction.StartTransaction }) starts.Enqueue(e.Raw); };
+        var rapor = new ConcurrentQueue<string>();
+
+        var scenario = QuickScenarioCatalog.All.Single(s => s.Title == "Çift StartTransaction");
+        await QuickCommandRunner.RunScenarioAsync(cp, scenario,
+            new QuickCommandParameters { ConnectorId = 1, IdTag = "CIFT-TAG", MeterWh = 7203258 }, rapor.Enqueue);
+
+        var payloads = starts.Select(r => OcppJson.ParseFrame(r).Payload!).ToList();
+        Assert.Equal(2, payloads.Count);
+        Assert.Equal(payloads[0]["timestamp"]!.ToString(), payloads[1]["timestamp"]!.ToString());
+        Assert.Equal(payloads[0]["meterStart"]!.ToString(), payloads[1]["meterStart"]!.ToString());
+        Assert.Equal("CIFT-TAG", payloads[1]["idTag"]!.GetValue<string>());
+
+        // Test CSMS'i her StartTransaction'a yeni numara verir (tekrar korumasi yok): sonuc "farkli" raporlanmali.
+        Assert.Contains(rapor, l => l.StartsWith("✖ Sonuç: farklı transactionId'ler alındı"));
+    }
+
+    [Fact]
     public async Task QuickCommand_StatusNotification_UpdatesTheConnector()
     {
         await using var cp = NewChargePoint();

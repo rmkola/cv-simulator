@@ -104,7 +104,10 @@ public sealed class QuickCommandParameters
     /// <summary>Field name for <see cref="Distortion.DropField"/>; empty = the command's first required field.</summary>
     public string? DistortionField { get; set; }
 
-    public DateTimeOffset Timestamp => DateTimeOffset.UtcNow.AddSeconds(TimestampOffsetSeconds);
+    /// <summary>Doluysa her mesaj bu zaman damgasını taşır (senaryo adımları aynı başlangıcı göndersin diye).</summary>
+    public DateTimeOffset? FixedTimestamp { get; set; }
+
+    public DateTimeOffset Timestamp => FixedTimestamp ?? DateTimeOffset.UtcNow.AddSeconds(TimestampOffsetSeconds);
 
     public QuickCommandParameters Copy() => (QuickCommandParameters)MemberwiseClone();
 }
@@ -273,8 +276,13 @@ public static class QuickCommandCatalog
 /// <summary>A step in a <see cref="QuickScenario"/>: one command, optionally with tweaked parameters.</summary>
 public sealed record ScenarioStep(string Action, int DelayMsAfter = 300, Action<QuickCommandParameters>? Adjust = null);
 
-/// <summary>A canned sequence of messages reproducing a known misbehavior of real devices.</summary>
-public sealed record QuickScenario(string Title, string Description, IReadOnlyList<ScenarioStep> Steps);
+/// <summary>
+/// A canned sequence of messages reproducing a known misbehavior of real devices.
+/// <paramref name="SameTimestamp"/>: bütün adımlar aynı zaman damgasını gönderir.
+/// <paramref name="Concurrent"/>: adımlar birbirinin cevabı beklenmeden aynı anda gönderilir.
+/// </summary>
+public sealed record QuickScenario(string Title, string Description, IReadOnlyList<ScenarioStep> Steps,
+    bool SameTimestamp = false, bool Concurrent = false);
 
 /// <summary>Out-of-order / duplicated / stale message sequences seen from misbehaving Charge Points.</summary>
 public static class QuickScenarioCatalog
@@ -288,12 +296,15 @@ public static class QuickScenarioCatalog
 
         new QuickScenario(
             "Çift StartTransaction",
-            "Aynı konnektör için arka arkaya iki StartTransaction gönderir.",
+            "Cevabı geç alan istasyonun tekrarı: aynı konnektör, kart, sayaç ve zaman damgasıyla iki StartTransaction'ı "
+            + "ilkinin cevabını beklemeden gönderir. İki cevap aynı transactionId'yi taşımalı (Tx 211203/211205).",
             new[]
             {
-                new ScenarioStep(OcppAction.StartTransaction),
-                new ScenarioStep(OcppAction.StartTransaction),
-            }),
+                new ScenarioStep(OcppAction.StartTransaction, 0),
+                new ScenarioStep(OcppAction.StartTransaction, 0),
+            },
+            SameTimestamp: true,
+            Concurrent: true),
 
         new QuickScenario(
             "Aynı transaction'ı iki kez durdur",
@@ -425,11 +436,29 @@ public static class QuickCommandRunner
         Action<QuickCommandParameters>? onSessionChanged = null, CancellationToken ct = default)
     {
         report($"▶ Senaryo: {scenario.Title} — {scenario.Description}");
+
+        // Adımlar aynı başlangıcı göndersin: zaman damgası bir kez alınır (saniyeye kırpılır, cihazlar böyle yollar).
+        var basis = p.Copy();
+        if (scenario.SameTimestamp)
+        {
+            var now = DateTimeOffset.UtcNow.AddSeconds(p.TimestampOffsetSeconds);
+            basis.FixedTimestamp = new DateTimeOffset(now.Year, now.Month, now.Day, now.Hour, now.Minute, now.Second, TimeSpan.Zero);
+        }
+
+        if (scenario.Concurrent)
+        {
+            await RunConcurrentAsync(cp, scenario, basis, p, report, onSessionChanged, ct).ConfigureAwait(false);
+            report($"■ Senaryo tamamlandı: {scenario.Title}");
+            return;
+        }
+
         for (int i = 0; i < scenario.Steps.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
             var step = scenario.Steps[i];
-            var stepParams = p.Copy();
+            var stepParams = basis.Copy();
+            stepParams.MeterWh = p.MeterWh;
+            stepParams.TransactionId = p.TransactionId;
             step.Adjust?.Invoke(stepParams);
             stepParams.RepeatCount = 1;
 
@@ -448,6 +477,42 @@ public static class QuickCommandRunner
                 await Task.Delay(step.DelayMsAfter, ct).ConfigureAwait(false);
         }
         report($"■ Senaryo tamamlandı: {scenario.Title}");
+    }
+
+    /// <summary>
+    /// Adımları birbirinin cevabını beklemeden aynı anda gönderir. Birden fazla StartTransaction varsa cevaplardaki
+    /// transactionId'ler karşılaştırılıp raporlanır: aynıysa tekrar gelen mesaj yeni işlem açmamış demektir.
+    /// </summary>
+    private static async Task RunConcurrentAsync(
+        ChargePoint cp, QuickScenario scenario, QuickCommandParameters basis, QuickCommandParameters p,
+        Action<string> report, Action<QuickCommandParameters>? onSessionChanged, CancellationToken ct)
+    {
+        var gonderimler = scenario.Steps.Select((step, i) =>
+        {
+            var stepParams = basis.Copy();
+            step.Adjust?.Invoke(stepParams);
+            stepParams.RepeatCount = 1;
+            var command = QuickCommandCatalog.ByAction(step.Action);
+            return SendOnceAsync(cp, command, stepParams, $"{command.Action} [eşzamanlı {i + 1}/{scenario.Steps.Count}]", report, ct);
+        }).ToList();
+        var updates = await Task.WhenAll(gonderimler).ConfigureAwait(false);
+
+        var txIds = updates.Where(u => u.TransactionId is not null).Select(u => u.TransactionId!.Value).ToList();
+        if (scenario.Steps.Count(s => s.Action == OcppAction.StartTransaction) > 1)
+        {
+            if (txIds.Count < 2)
+                report("✖ Sonuç: cevaplardan transactionId okunamadı; karşılaştırma yapılamadı.");
+            else if (txIds.Distinct().Count() == 1)
+                report($"✔ Sonuç: iki StartTransaction aynı transactionId'yi aldı ({txIds[0]}); çift işlem açılmadı.");
+            else
+                report($"✖ Sonuç: farklı transactionId'ler alındı ({string.Join(", ", txIds)}); çift işlem açıldı.");
+        }
+
+        if (txIds.Count > 0)
+        {
+            p.TransactionId = txIds[0];
+            onSessionChanged?.Invoke(p);
+        }
     }
 
     /// <summary>Sends a hand-written action name (unknown to the Central System) with a free payload.</summary>
